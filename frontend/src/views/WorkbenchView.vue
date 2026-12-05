@@ -46,22 +46,31 @@
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
-          <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
-          <td>{{ row.status }}</td>
-          <td class="row-actions">
-            <button
-              v-for="action in meta.actions"
-              :key="action"
-              class="link"
-              type="button"
-              :data-testid="`action-${row.id}-${action}`"
-              @click="runAction(action, row)"
-            >
-              {{ action }}
-            </button>
-          </td>
-        </tr>
+        <template v-for="row in rows" :key="String(row.id)">
+          <tr :data-testid="`row-${row.id}`" :data-status="String(row.status)">
+            <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
+            <td>{{ row.status }}</td>
+            <td class="row-actions">
+              <button
+                v-for="action in meta.actions"
+                :key="action"
+                class="link"
+                type="button"
+                :data-testid="`action-${row.id}-${action}`"
+                @click="runAction(action, row)"
+              >
+                {{ action }}
+              </button>
+            </td>
+          </tr>
+          <tr v-if="meta.detailFields && hasDetail(row)" class="detail-row" :data-testid="`detail-${row.id}`">
+            <td :colspan="meta.fields.length + 2">
+              <span v-for="field in meta.detailFields" :key="field" class="detail-item">
+                {{ field }}：{{ row[field] || '—' }}
+              </span>
+            </td>
+          </tr>
+        </template>
         <tr v-if="!rows.length">
           <td :colspan="meta.fields.length + 2" class="empty-state">
             暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
@@ -69,6 +78,8 @@
         </tr>
       </tbody>
     </table></div>
+
+    <p v-if="resultMessage" class="success-text" data-testid="action-result">{{ resultMessage }}</p>
 
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
@@ -86,6 +97,27 @@
       </form>
     </div>
 
+    <div v-if="pendingAction" class="modal-backdrop" data-testid="action-modal">
+      <form class="modal" @submit.prevent="submitAction">
+        <h3>{{ pendingAction.action }}：{{ pendingAction.row[meta.fields[0]] }}</h3>
+        <label v-for="input in pendingAction.inputs" :key="input.field" class="create-field">
+          <span>{{ input.label }}</span>
+          <input
+            v-model="pendingAction.values[input.field]"
+            :data-testid="`action-input-${input.field}`"
+            :placeholder="input.placeholder"
+            :required="input.required"
+          />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="pendingAction = null">取消</button>
+          <button class="btn primary" data-testid="submit-action" type="submit" :disabled="acting">
+            {{ acting ? '提交中…' : '确认提交' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
       <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
@@ -95,7 +127,6 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-
 import {
   createEntry,
   downloadEntries,
@@ -115,6 +146,15 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const resultMessage = ref('')
+const acting = ref(false)
+type PendingAction = {
+  action: string
+  row: EntryRow
+  values: Record<string, string>
+  inputs: { field: string; label: string; placeholder: string; required?: boolean }[]
+}
+const pendingAction = ref<PendingAction | null>(null)
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -129,6 +169,10 @@ const statusSummary = computed(() =>
     count: rows.value.filter((row) => String(row.status) === status).length,
   })),
 )
+
+function hasDetail(row: EntryRow): boolean {
+  return Boolean(meta.detailFields?.some((field) => row[field]))
+}
 
 function resetFilters() {
   filters.value = {}
@@ -167,12 +211,46 @@ async function submitCreate() {
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  resultMessage.value = ''
+  const inputs = meta.actionInputs?.[action]
+  if (inputs?.length) {
+    // 需要补充办理参数的动作用弹窗收集，比如巡查补测接续选择巡查对象。
+    pendingAction.value = { action, row, values: {}, inputs }
+    return
+  }
+  await submitActionValues(action, row, {})
+}
+
+async function submitAction() {
+  if (!pendingAction.value) return
+  acting.value = true
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    const done = await submitActionValues(
+      pendingAction.value.action,
+      pendingAction.value.row,
+      pendingAction.value.values,
+    )
+    if (done) pendingAction.value = null
+  } finally {
+    acting.value = false
+  }
+}
+
+async function submitActionValues(
+  action: string,
+  row: EntryRow,
+  values: Record<string, string>,
+): Promise<boolean> {
+  errorMessage.value = ''
+  try {
+    const result = await applyAction(meta.key, Number(row.id), action, values)
     if (!result.ok) throw new Error(result.message)
+    resultMessage.value = result.message
     await reload()
+    return true
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
+    return false
   }
 }
 

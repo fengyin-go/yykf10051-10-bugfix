@@ -9,12 +9,18 @@ from app.store import store
 class BaseModuleService:
     MODULE = ""
     ENTITY = ""
+    # 同一业务动作需要一起落库的模块。巡查转办就是巡查 + 裂缝两处写入，
+    # 只有放进同一个事务，登记回执成功时裂缝草稿才一定在清单里。
+    RELATED_MODULES: tuple[str, ...] = ()
     LIST_FIELDS: list[str] = []
     REQUIRED_FIELDS: list[str] = []
     STATUS_ORDER: list[str] = []
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
     ACTION_HOLD = None
+
+    def edit_modules(self) -> tuple[str, ...]:
+        return (self.MODULE, *self.RELATED_MODULES)
 
     def list_entries(
         self,
@@ -45,7 +51,7 @@ class BaseModuleService:
         return store.find(self.MODULE, entry_id)
 
     def create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
-        with store.edit(self.MODULE):
+        with store.edit(*self.edit_modules()):
             return self._create_entry(values)
 
     def _create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
@@ -61,15 +67,28 @@ class BaseModuleService:
         entry["status"] = self.STATUS_ORDER[0]
         entry["pending"] = True
         entry["abnormal"] = False
+        # 实际登记人随记录落库；转办接续和巡查回写都不得改写它。
+        entry["登记人"] = str(values.get("登记人") or values.get("负责人") or "").strip()
         rows.append(entry)
-        self.after_create(entry)
+        self.after_create(entry, values)
         return entry, []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        with store.edit(self.MODULE):
-            return self._run_action(entry_id, action)
+    def create_message(self, entry: dict[str, Any]) -> str:
+        return f"{self.ENTITY}已登记"
 
-    def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def action_message(self, entry: dict[str, Any], action: str) -> str:
+        return f"{self.ENTITY}已{action}"
+
+    def run_action(
+        self, entry_id: int, action: str, values: dict[str, Any] | None = None
+    ) -> tuple[dict[str, Any] | None, str]:
+        with store.edit(*self.edit_modules()):
+            return self._run_action(entry_id, action, values or {})
+
+    def _run_action(
+        self, entry_id: int, action: str, values: dict[str, Any] | None = None
+    ) -> tuple[dict[str, Any] | None, str]:
+        values = values or {}
         entry = store.find(self.MODULE, entry_id)
         if entry is None:
             return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
@@ -87,8 +106,8 @@ class BaseModuleService:
         entry["status"] = target
         entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
         entry["abnormal"] = action in self.NEGATIVE_ACTIONS
-        self.after_action(entry, action)
-        return entry, f"{self.ENTITY}已{action}"
+        self.after_action(entry, action, values)
+        return entry, self.action_message(entry, action)
 
     def domain_snapshot(self) -> dict[str, Any]:
         """返回本模块的状态统计与业务对象，供其他模块读取。"""
@@ -107,8 +126,8 @@ class BaseModuleService:
         }
 
 
-    def after_create(self, entry):
+    def after_create(self, entry, values=None):
         pass
 
-    def after_action(self, entry, action):
+    def after_action(self, entry, action, values=None):
         pass
